@@ -1,0 +1,30 @@
+# Dependencies & build output
+node_modules/
+dist/
+.space-build/
+audits/
+.harness/
+
+# Personal data — never commit
+app.db
+app.db-*
+*.db
+*.db-*
+blobs/
+*.sqlite
+*.sqlite-*
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
+*secret*
+
+# Local tooling
+.DS_Store
+*.tsbuildinfo
+DATA-PLAN.md
+DATA-PLAN-DRAFT.md

@@ -1,0 +1,8 @@
+{
+  "description": "Folio 阅界：iPad 外语阅读 App，读英文文章与原著，点词看语境释义与例句，长难句拆解，生词本间隔复习，并按水平与兴趣每日推荐阅读。",
+  "entry": "client/dist/index.html",
+  "name": "Folio 阅界",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "wai-yu-yue-du-app"
+}
