@@ -217,9 +217,30 @@ function vocabOut(row: typeof schema.vocab.$inferSelect) {
   };
 }
 
+// Only page-image markers pointing at our own uploaded blobs may be stored;
+// any other `[[img...` text from an imported file is escaped so a crafted
+// book cannot make the reader load an external URL.
+const PAGE_IMAGE_KEY = /^pages\/[0-9a-f-]{36}\.(jpg|png|webp|gif)$/;
+function sanitizeSections(
+  sections: { heading: string; paragraphs: string[] }[],
+): { heading: string; paragraphs: string[] }[] {
+  return sections.map((section) => ({
+    heading: section.heading,
+    paragraphs: section.paragraphs.map((p) => {
+      const key = p.match(/^\[\[img:key:(.+)\]\]$/)?.[1];
+      if (key && PAGE_IMAGE_KEY.test(key)) return p;
+      return p.replace(/\[\[img/g, "[[ img");
+    }),
+  }));
+}
+
 function countWords(sections: { paragraphs: string[] }[]): number {
   let n = 0;
-  for (const s of sections) for (const p of s.paragraphs) n += p.split(/\s+/).filter(Boolean).length;
+  for (const s of sections)
+    for (const p of s.paragraphs) {
+      if (p.startsWith("[[img")) continue; // page-image marker, not text
+      n += p.split(/\s+/).filter(Boolean).length;
+    }
   return n;
 }
 
@@ -610,7 +631,7 @@ export const Actions = {
           sourceUrl: args.sourceUrl,
           sourceName: args.sourceName,
           kind: "article",
-          sections: JSON.stringify(args.sections),
+          sections: JSON.stringify(sanitizeSections(args.sections)),
           wordCount: countWords(args.sections),
         })
         .returning();
@@ -647,8 +668,28 @@ export const Actions = {
     },
   }),
 
+  uploadPageImage: defineAction({
+    description:
+      "Stores one page image (comic CBZ page or scanned-PDF page) parsed in the browser; returns the blob key to reference from a document section.",
+    request: z.object({
+      dataBase64: z.string().min(1).max(12_000_000),
+      mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]),
+    }),
+    response: z.object({ key: z.string() }),
+    async handler(ctx, args) {
+      const ext = args.mimeType.split("/")[1] ?? "jpg";
+      const key = `pages/${crypto.randomUUID()}.${ext === "jpeg" ? "jpg" : ext}`;
+      const binary = atob(args.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      return { key };
+    },
+  }),
+
   importDocument: defineAction({
-    description: "Imports a book or article from pasted text or an uploaded TXT/Markdown/EPUB file parsed in the browser.",
+    description:
+      "Imports a book or article from pasted text or an uploaded ebook file (EPUB/PDF/MOBI/AZW3/FB2/DOCX/ODT/RTF/HTML/TXT/Markdown/CBZ) parsed in the browser.",
     request: z.object({
       title: z.string().trim().min(1).max(500),
       author: z.string().max(200).default(""),
@@ -658,7 +699,9 @@ export const Actions = {
     response: z.object({ documentId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const sections = args.sections.filter((s) => s.paragraphs.some((p) => p.trim().length > 0));
+      const sections = sanitizeSections(
+        args.sections.filter((s) => s.paragraphs.some((p) => p.trim().length > 0)),
+      );
       if (sections.length === 0) throw new Error("没有读到正文内容，检查一下文件或粘贴的文字。");
       const [doc] = await db
         .insert(schema.documents)
@@ -692,8 +735,23 @@ export const Actions = {
       const words = await db
         .select({ lemma: schema.vocab.lemma, meaningZh: schema.vocab.meaningZh })
         .from(schema.vocab);
+      // Resolve page-image markers `[[img:key:<blobKey>]]` to readable URLs.
+      const sections = parseSections(doc.sections);
+      for (const section of sections) {
+        section.paragraphs = await Promise.all(
+          section.paragraphs.map(async (p) => {
+            const key = p.match(/^\[\[img:key:(.+)\]\]$/)?.[1];
+            if (!key || !PAGE_IMAGE_KEY.test(key)) return p.replace(/\[\[img/g, "[[ img");
+            try {
+              return `[[imgurl:${await ctx.blobs.getUrl(key)}]]`;
+            } catch {
+              return "（这一页图片已丢失）";
+            }
+          }),
+        );
+      }
       return {
-        document: { ...docSummary(doc), sections: parseSections(doc.sections) },
+        document: { ...docSummary(doc), sections },
         savedWords: words,
       };
     },
@@ -742,6 +800,24 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const [doc] = await db
+        .select()
+        .from(schema.documents)
+        .where(eq(schema.documents.id, args.id));
+      if (doc) {
+        for (const section of parseSections(doc.sections)) {
+          for (const p of section.paragraphs) {
+            const key = p.match(/^\[\[img:key:(.+)\]\]$/)?.[1];
+            if (key) {
+              try {
+                await ctx.blobs.delete(key);
+              } catch {
+                // already gone; deleting the document still proceeds
+              }
+            }
+          }
+        }
+      }
       await db.delete(schema.documents).where(eq(schema.documents.id, args.id));
       await db
         .update(schema.recommendations)

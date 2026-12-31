@@ -28,3 +28,9 @@ credentials*
 *.tsbuildinfo
 DATA-PLAN.md
 DATA-PLAN-DRAFT.md
+.space-build-cloudflare/
+.space-build-cvm/
+.xmds-icon
+icon.webp
+AGENTS.md
+bun.lock

@@ -26,6 +26,7 @@ import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client"
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { parseEbookFile, SUPPORTED_FORMATS, textToSections } from "./ebook";
 
 setFailureNoticeText(() => "操作没成功，请检查网络后再试一次。");
 
@@ -214,7 +215,7 @@ export function App() {
       <div className="mx-auto flex max-w-6xl">
         {/* iPad / desktop rail */}
         <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col gap-1 px-4 pb-6 pt-safe md:flex">
-          <p className="font-reading px-2 pb-1 pt-6 text-lg font-bold">Folio 阅界</p>
+          <p className="font-reading px-2 pb-1 pt-6 text-lg font-bold">Lexlume 阅光</p>
           <p className="px-2 pb-5 text-xs text-[var(--dim)]">
             {profile ? `${profile.level} · 每日 ${profile.dailyGoalMin} 分钟` : " "}
           </p>
@@ -711,7 +712,7 @@ function ShelfView(props: {
           <Library className="mx-auto text-[var(--accent)]" size={28} />
           <p className="mt-3 font-semibold">书架还是空的</p>
           <p className="mx-auto mt-1 max-w-md text-sm leading-6 text-[var(--dim)]">
-            从今日推荐开始读第一篇，或导入你自己的英文书（EPUB / TXT / Markdown）、粘贴文章、贴一个网页链接。
+            从今日推荐开始读第一篇，或导入你自己的英文书（{SUPPORTED_FORMATS}）、粘贴文章、贴一个网页链接。
           </p>
           <button
             type="button"
@@ -1039,7 +1040,17 @@ function Reader(props: {
               className="font-reading mt-6"
               style={{ fontSize: `${fontSize}px`, lineHeight: props.profile.lineHeightPct / 100 }}
             >
-              {activeSection.paragraphs.map((paragraph, pIdx) => (
+              {activeSection.paragraphs.map((paragraph, pIdx) =>
+                paragraph.startsWith("[[imgurl:") ? (
+                  <div key={pIdx} className="mb-5">
+                    <img
+                      src={paragraph.slice("[[imgurl:".length, -2)}
+                      alt={activeSection.heading || `第 ${pIdx + 1} 页`}
+                      className="mx-auto w-full max-w-[36rem] rounded-lg border border-[var(--border)]"
+                      loading="lazy"
+                    />
+                  </div>
+                ) : (
                 <div key={pIdx} className="mb-5">
                   <p>
                     {mode === "sentence"
@@ -1142,7 +1153,8 @@ function Reader(props: {
                     </p>
                   )}
                 </div>
-              ))}
+                ),
+              )}
             </div>
 
             {/* Section navigation */}
@@ -1910,128 +1922,8 @@ function SettingsView(props: { profile: Home["profile"]; onSaved: () => void }) 
 }
 
 // ---------------------------------------------------------------------------
-// Import: paste text / upload TXT·MD·EPUB / paste URL
+// Import: paste text / upload ebook file / paste URL
 // ---------------------------------------------------------------------------
-
-function textToSections(text: string): { heading: string; paragraphs: string[] }[] {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  const sections: { heading: string; paragraphs: string[] }[] = [];
-  let current: { heading: string; paragraphs: string[] } = { heading: "", paragraphs: [] };
-  let buffer: string[] = [];
-  const flushBuffer = () => {
-    const para = buffer.join(" ").trim();
-    if (para) current.paragraphs.push(para);
-    buffer = [];
-  };
-  const flushSection = () => {
-    flushBuffer();
-    if (current.paragraphs.length > 0) sections.push(current);
-  };
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    const headingMatch = line.match(/^#{1,3}\s+(.+)$/) ?? line.match(/^(chapter\s+[\divxlc]+.*)$/i);
-    if (headingMatch?.[1] && line.length < 120) {
-      flushSection();
-      current = { heading: headingMatch[1].trim(), paragraphs: [] };
-    } else if (line === "") {
-      flushBuffer();
-    } else {
-      buffer.push(line.replace(/^#{1,6}\s+/, ""));
-    }
-  }
-  flushSection();
-  return sections.length ? sections : [{ heading: "", paragraphs: [text.trim()] }];
-}
-
-// Minimal ZIP reader for EPUB (stored + deflate entries) using the native
-// DecompressionStream — no third-party unzip dependency.
-async function unzipEntries(file: File): Promise<Map<string, () => Promise<string>>> {
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  // Find End Of Central Directory record.
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i--) {
-    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error("这个文件不是有效的 EPUB（ZIP 结构损坏）。");
-  const count = view.getUint16(eocd + 10, true);
-  let offset = view.getUint32(eocd + 16, true);
-  const entries = new Map<string, () => Promise<string>>();
-  const decoder = new TextDecoder("utf-8");
-  for (let n = 0; n < count; n++) {
-    if (view.getUint32(offset, true) !== 0x02014b50) break;
-    const method = view.getUint16(offset + 10, true);
-    const compressedSize = view.getUint32(offset + 20, true);
-    const nameLen = view.getUint16(offset + 28, true);
-    const extraLen = view.getUint16(offset + 30, true);
-    const commentLen = view.getUint16(offset + 32, true);
-    const localOffset = view.getUint32(offset + 42, true);
-    const name = decoder.decode(buf.slice(offset + 46, offset + 46 + nameLen));
-    entries.set(name, async () => {
-      const localNameLen = view.getUint16(localOffset + 26, true);
-      const localExtraLen = view.getUint16(localOffset + 28, true);
-      const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-      const compressed = buf.slice(dataStart, dataStart + compressedSize);
-      if (method === 0) return decoder.decode(compressed);
-      if (method !== 8) throw new Error("这个 EPUB 用了不支持的压缩方式。");
-      const stream = new Blob([compressed as BlobPart])
-        .stream()
-        .pipeThrough(new DecompressionStream("deflate-raw"));
-      return await new Response(stream).text();
-    });
-    offset += 46 + nameLen + extraLen + commentLen;
-  }
-  return entries;
-}
-
-async function parseEpub(file: File): Promise<{
-  title: string;
-  author: string;
-  sections: { heading: string; paragraphs: string[] }[];
-}> {
-  const entries = await unzipEntries(file);
-  const containerEntry = entries.get("META-INF/container.xml");
-  if (!containerEntry) throw new Error("这个 EPUB 结构不完整（缺 container.xml）。");
-  const containerXml = await containerEntry();
-  const opfPath = containerXml.match(/full-path="([^"]+)"/)?.[1];
-  if (!opfPath) throw new Error("这个 EPUB 里找不到目录文件。");
-  const opfEntry = entries.get(opfPath);
-  if (!opfEntry) throw new Error("这个 EPUB 里找不到目录文件。");
-  const opfXml = await opfEntry();
-  const doc = new DOMParser().parseFromString(opfXml, "application/xml");
-  const title = doc.getElementsByTagName("dc:title")[0]?.textContent?.trim() ?? file.name;
-  const author = doc.getElementsByTagName("dc:creator")[0]?.textContent?.trim() ?? "";
-  const opfDir = opfPath.includes("/") ? opfPath.slice(0, opfPath.lastIndexOf("/") + 1) : "";
-
-  const manifest = new Map<string, string>();
-  for (const item of Array.from(doc.getElementsByTagName("item"))) {
-    const id = item.getAttribute("id");
-    const href = item.getAttribute("href");
-    if (id && href) manifest.set(id, href);
-  }
-  const spineIds = Array.from(doc.getElementsByTagName("itemref"))
-    .map((el) => el.getAttribute("idref"))
-    .filter((x): x is string => Boolean(x));
-
-  const sections: { heading: string; paragraphs: string[] }[] = [];
-  for (const id of spineIds) {
-    const href = manifest.get(id);
-    if (!href) continue;
-    const path = opfDir + decodeURIComponent(href.split("#")[0] ?? href);
-    const entry = entries.get(path) ?? entries.get(decodeURIComponent(href));
-    if (!entry) continue;
-    const html = await entry();
-    const page = new DOMParser().parseFromString(html, "text/html");
-    const heading =
-      page.querySelector("h1, h2, h3")?.textContent?.trim().slice(0, 200) ?? "";
-    const paragraphs = Array.from(page.querySelectorAll("p"))
-      .map((p) => p.textContent?.replace(/\s+/g, " ").trim() ?? "")
-      .filter((p) => p.length > 0);
-    if (paragraphs.length > 0) sections.push({ heading, paragraphs });
-  }
-  if (sections.length === 0) throw new Error("这个 EPUB 里没读到正文段落。");
-  return { title, author, sections };
-}
 
 function ImportSheet(props: {
   onClose: () => void;
@@ -2077,34 +1969,56 @@ function ImportSheet(props: {
     importDoc.mutate({ title: title.trim(), author: author.trim(), kind, sections: textToSections(text) });
   };
 
+  const [progress, setProgress] = useState("");
+
   const handleFile = async (file: File) => {
     setError("");
     setBusy(true);
+    setProgress(`正在解析《${file.name}》…`);
     try {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith(".epub")) {
-        const parsed = await parseEpub(file);
-        importDoc.mutate({
-          title: parsed.title,
-          author: parsed.author,
-          kind: "book",
-          sections: parsed.sections,
+      const parsed = await parseEbookFile(file);
+      // Upload page images (CBZ / scanned PDF) and swap placeholders for keys.
+      const keys: string[] = [];
+      for (let i = 0; i < parsed.images.length; i++) {
+        setProgress(`正在保存页面图片 ${i + 1} / ${parsed.images.length}…`);
+        const blob = parsed.images[i];
+        if (!blob) continue;
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error("页面图片读取失败。"));
+          reader.readAsDataURL(blob);
         });
-      } else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".markdown")) {
-        const content = await file.text();
-        const fileTitle = file.name.replace(/\.(txt|md|markdown)$/i, "");
-        importDoc.mutate({
-          title: title.trim() || fileTitle,
-          author: author.trim(),
-          kind,
-          sections: textToSections(content),
+        const mimeType = (
+          ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(blob.type)
+            ? blob.type
+            : "image/jpeg"
+        ) as "image/jpeg" | "image/png" | "image/webp" | "image/gif";
+        const { key } = await api.uploadPageImage({
+          dataBase64: dataUrl.split(",")[1] ?? "",
+          mimeType,
         });
-      } else {
-        setBusy(false);
-        setError("目前支持 EPUB、TXT、Markdown 文件。PDF 可以先复制文字粘贴导入。");
+        keys.push(key);
       }
+      const sections = parsed.sections.map((section) => ({
+        heading: section.heading,
+        paragraphs: section.paragraphs.map((p) => {
+          const idx = p.match(/^\[\[img:(\d+)\]\]$/)?.[1];
+          if (idx === undefined) return p;
+          const key = keys[parseInt(idx, 10)];
+          return key ? `[[img:key:${key}]]` : "（这一页图片导入失败）";
+        }),
+      }));
+      setProgress("正在放进书架…");
+      importDoc.mutate({
+        title: title.trim() || parsed.title,
+        author: author.trim() || parsed.author,
+        kind: "book",
+        sections,
+      });
     } catch (e) {
       setBusy(false);
+      setProgress("");
       setError(e instanceof Error ? e.message : "这个文件没能读出来，换一个试试。");
     }
   };
@@ -2207,14 +2121,17 @@ function ImportSheet(props: {
           <div className="mt-4">
             <label className="flex cursor-pointer flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-[var(--border)] px-4 py-8 text-center">
               <BookOpen size={28} className="text-[var(--accent)]" />
-              <span className="font-semibold">选择 EPUB / TXT / Markdown 文件</span>
-              <span className="text-sm text-[var(--dim)]">
-                EPUB 会自动按章节拆分。文件只在你的设备上解析，正文存进书架。
+              <span className="font-semibold">选择电子书文件</span>
+              <span className="text-sm leading-6 text-[var(--dim)]">
+                支持 {SUPPORTED_FORMATS}，也支持 ZIP（内含上述格式或图片页）。
+                <br />
+                自动按章节/页拆分，文件只在你的设备上解析，正文存进书架。
+                带 DRM 或密码保护的文件无法导入，会给出提示。
               </span>
               <input
                 aria-label="选择文件"
                 type="file"
-                accept=".epub,.txt,.md,.markdown"
+                accept=".epub,.pdf,.mobi,.azw,.azw3,.prc,.fb2,.docx,.odt,.rtf,.html,.htm,.xhtml,.txt,.md,.markdown,.cbz,.zip"
                 className="sr-only"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -2223,8 +2140,8 @@ function ImportSheet(props: {
               />
             </label>
             {busy && (
-              <p className="mt-3 flex items-center gap-2 text-sm text-[var(--dim)]">
-                <Loader2 className="animate-spin" size={16} /> 解析导入中…
+              <p role="status" className="mt-3 flex items-center gap-2 text-sm text-[var(--dim)]">
+                <Loader2 className="animate-spin" size={16} /> {progress || "解析导入中…"}
               </p>
             )}
           </div>
