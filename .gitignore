@@ -10,9 +10,15 @@ app.db
 app.db-*
 *.db
 *.db-*
+*.db-journal
 blobs/
+**/blobs/
 *.sqlite
 *.sqlite-*
+*.sqlite3
+exports/
+*.tsv
+*.apkg
 
 # Secrets & environment
 .env
@@ -20,8 +26,10 @@ blobs/
 !.env.example
 *.pem
 *.key
+*.p12
 credentials*
 *secret*
+.netrc
 
 # Local tooling
 .DS_Store

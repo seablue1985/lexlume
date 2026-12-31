@@ -1,0 +1,11 @@
+CREATE TABLE ai_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  action TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT 'ctx.inference',
+  input_chars INTEGER NOT NULL DEFAULT 0,
+  output_chars INTEGER NOT NULL DEFAULT 0,
+  est_input_tokens INTEGER NOT NULL DEFAULT 0,
+  est_output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);

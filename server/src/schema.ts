@@ -8,6 +8,7 @@ export const profile = sqliteTable("profile", {
   fontSize: integer("font_size").notNull(),
   lineHeightPct: integer("line_height_pct").notNull(),
   theme: text("theme").notNull(),
+  inlineGloss: integer("inline_gloss").notNull().default(1),
 });
 
 export const documents = sqliteTable("documents", {
@@ -39,6 +40,8 @@ export const vocab = sqliteTable("vocab", {
   contextSentence: text("context_sentence").notNull().default(""),
   sourceTitle: text("source_title").notNull().default(""),
   documentId: integer("document_id"),
+  kind: text("kind", { enum: ["word", "phrase"] }).notNull().default("word"),
+  status: text("status", { enum: ["new", "learning", "mastered"] }).notNull().default("new"),
   intervalDays: integer("interval_days").notNull().default(1),
   reps: integer("reps").notNull().default(0),
   lapses: integer("lapses").notNull().default(0),
@@ -71,6 +74,32 @@ export const lookupCache = sqliteTable("lookup_cache", {
   cacheKey: text("cache_key").notNull(),
   kind: text("kind").notNull(),
   payload: text("payload").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+export const highlights = sqliteTable("highlights", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  documentId: integer("document_id"),
+  documentTitle: text("document_title").notNull().default(""),
+  sourceUrl: text("source_url").notNull().default(""),
+  text: text("text").notNull(),
+  note: text("note").notNull().default(""),
+  sectionIndex: integer("section_index").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// AI 用量记录：每次模型调用的次数与输入/输出规模（字符数 + token 估算），
+// 用于成本测算。token 为按字符构成估算（中文≈1 token/字，英文≈4 字符/token），
+// 平台推理不回传真实 token 数与模型名，model 记为平台标识。
+export const aiUsage = sqliteTable("ai_usage", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  action: text("action").notNull(),
+  model: text("model").notNull().default("ctx.inference"),
+  inputChars: integer("input_chars").notNull().default(0),
+  outputChars: integer("output_chars").notNull().default(0),
+  estInputTokens: integer("est_input_tokens").notNull().default(0),
+  estOutputTokens: integer("est_output_tokens").notNull().default(0),
+  cached: integer("cached").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

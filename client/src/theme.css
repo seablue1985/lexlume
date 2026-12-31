@@ -113,6 +113,30 @@
   background: var(--surface-alt);
 }
 
+/* Inline gloss above saved words/phrases (行内小释义) */
+.inline-gloss {
+  ruby-align: center;
+  white-space: nowrap;
+}
+.saved-word, .learning-word {
+  white-space: nowrap;
+}
+.inline-gloss rt {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  font-size: 0.42em;
+  line-height: 1.1;
+  color: var(--amber);
+  font-weight: 600;
+  user-select: none;
+}
+.learning-word {
+  background: var(--surface-alt);
+  border-bottom: 1.5px dotted var(--accent);
+  border-radius: 2px;
+  padding: 0 1px;
+  cursor: pointer;
+}
+
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2.25rem;

@@ -32,6 +32,7 @@ const DEFAULT_PROFILE = {
   fontSize: 20,
   lineHeightPct: 175,
   theme: "auto",
+  inlineGloss: 1,
 };
 
 // Interest tag -> English search phrasing for free long-form reading.
@@ -63,6 +64,7 @@ const profileSchema = z.object({
   fontSize: z.number(),
   lineHeightPct: z.number(),
   theme: z.string(),
+  inlineGloss: z.boolean(),
 });
 
 const docSummarySchema = z.object({
@@ -77,6 +79,8 @@ const docSummarySchema = z.object({
   progressSection: z.number(),
   progressFraction: z.number(),
   finished: z.boolean(),
+  unknownRate: z.number().nullable(),
+  difficultyTier: z.string(),
   lastReadAt: z.string().nullable(),
   createdAt: z.string(),
 });
@@ -90,6 +94,8 @@ const recoSchema = z.object({
   introZh: z.string(),
   whyZh: z.string(),
   difficulty: z.string(),
+  unknownRate: z.number().nullable(),
+  difficultyTier: z.string(),
   readMinutes: z.number(),
   status: z.string(),
   documentId: z.number().nullable(),
@@ -109,6 +115,8 @@ const vocabSchema = z.object({
   contextSentence: z.string(),
   sourceTitle: z.string(),
   documentId: z.number().nullable(),
+  kind: z.string(),
+  status: z.string(),
   intervalDays: z.number(),
   reps: z.number(),
   lapses: z.number(),
@@ -140,6 +148,7 @@ function profileOut(row: typeof schema.profile.$inferSelect) {
     fontSize: row.fontSize,
     lineHeightPct: row.lineHeightPct,
     theme: row.theme,
+    inlineGloss: row.inlineGloss === 1,
   };
 }
 
@@ -160,7 +169,62 @@ function parseSections(raw: string): { heading: string; paragraphs: string[] }[]
   }
 }
 
-function docSummary(row: typeof schema.documents.$inferSelect) {
+// Estimated unknown-word rate for this reader (CET-6+ aiming at GRE):
+// saved-but-unmastered words count as unknown, mastered as known, and the
+// rest is estimated from word-length distribution. Always labeled 预估.
+function lemmaVariants(lemma: string): string[] {
+  const b = lemma.toLowerCase();
+  return [b, `${b}s`, `${b}es`, `${b}ed`, `${b}d`, `${b}ing`,
+    b.endsWith("e") ? `${b.slice(0, -1)}ing` : `${b}ing`,
+    b.endsWith("y") ? `${b.slice(0, -1)}ies` : `${b}s`];
+}
+function estimateUnknownRate(
+  text: string,
+  mastered: Set<string>,
+  unmastered: Set<string>,
+): number | null {
+  const tokens = text.toLowerCase().match(/[a-z][a-z'-]*/g) ?? [];
+  if (tokens.length < 40) return null;
+  let unknown = 0;
+  for (const t of tokens) {
+    const w = t.replace(/'s$/, "");
+    if (mastered.has(w)) continue;
+    if (unmastered.has(w)) { unknown += 1; continue; }
+    const len = w.replace(/[-']/g, "").length;
+    unknown += len <= 4 ? 0.003 : len === 5 ? 0.008 : len === 6 ? 0.015
+      : len === 7 ? 0.03 : len === 8 ? 0.07 : len === 9 ? 0.13
+      : len === 10 ? 0.2 : 0.3;
+  }
+  return Math.round((unknown / tokens.length) * 1000) / 10; // percent, 1 decimal
+}
+function difficultyTier(rate: number | null): string {
+  if (rate === null) return "";
+  if (rate < 2) return "轻松";
+  if (rate < 4) return "适中";
+  if (rate < 7) return "偏难";
+  return "很有挑战";
+}
+function vocabSets(rows: { lemma: string; status: string }[]) {
+  const mastered = new Set<string>();
+  const unmastered = new Set<string>();
+  for (const r of rows) {
+    if (r.lemma.includes(" ")) continue;
+    for (const v of lemmaVariants(r.lemma))
+      (r.status === "mastered" ? mastered : unmastered).add(v);
+  }
+  return { mastered, unmastered };
+}
+
+function docSummary(
+  row: typeof schema.documents.$inferSelect,
+  sets?: { mastered: Set<string>; unmastered: Set<string> },
+) {
+  const rate = sets
+    ? estimateUnknownRate(
+        parseSections(row.sections).flatMap((sec) => sec.paragraphs)
+          .filter((t) => !t.startsWith("[[img")).join(" "),
+        sets.mastered, sets.unmastered)
+    : null;
   return {
     id: row.id,
     title: row.title,
@@ -173,12 +237,20 @@ function docSummary(row: typeof schema.documents.$inferSelect) {
     progressSection: row.progressSection,
     progressFraction: row.progressFraction,
     finished: row.finished === 1,
+    unknownRate: rate,
+    difficultyTier: difficultyTier(rate),
     lastReadAt: row.lastReadAt ? row.lastReadAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
   };
 }
 
-function recoOut(row: typeof schema.recommendations.$inferSelect) {
+function recoOut(
+  row: typeof schema.recommendations.$inferSelect,
+  sets?: { mastered: Set<string>; unmastered: Set<string> },
+) {
+  const rate = sets
+    ? estimateUnknownRate(`${row.title}. ${row.snippet}`, sets.mastered, sets.unmastered)
+    : null;
   return {
     id: row.id,
     title: row.title,
@@ -188,6 +260,8 @@ function recoOut(row: typeof schema.recommendations.$inferSelect) {
     introZh: row.introZh,
     whyZh: row.whyZh,
     difficulty: row.difficulty,
+    unknownRate: rate,
+    difficultyTier: difficultyTier(rate),
     readMinutes: row.readMinutes,
     status: row.status,
     documentId: row.documentId,
@@ -209,6 +283,8 @@ function vocabOut(row: typeof schema.vocab.$inferSelect) {
     contextSentence: row.contextSentence,
     sourceTitle: row.sourceTitle,
     documentId: row.documentId,
+    kind: row.kind,
+    status: row.status,
     intervalDays: row.intervalDays,
     reps: row.reps,
     lapses: row.lapses,
@@ -267,6 +343,34 @@ async function cacheGet(db: Db, key: string): Promise<unknown | null> {
   }
 }
 
+// --- AI usage logging (cost measurement) -----------------------------------
+// The platform inference API does not return real token counts or a model
+// name, so tokens are estimated from character composition:
+// CJK chars ≈ 1 token each, other chars ≈ 4 per token. Cache hits log a
+// zero-cost row so hit rate is visible.
+function estimateTokens(text: string): number {
+  let cjk = 0;
+  for (const ch of text) if (/[\u4e00-\u9fff\u3000-\u30ff]/.test(ch)) cjk++;
+  return Math.round(cjk + (text.length - cjk) / 4);
+}
+async function logUsage(
+  db: Db, action: string, input: string, output: string, cached = false,
+) {
+  try {
+    await db.insert(schema.aiUsage).values({
+      action,
+      model: "ctx.inference",
+      inputChars: input.length,
+      outputChars: output.length,
+      estInputTokens: cached ? 0 : estimateTokens(input),
+      estOutputTokens: cached ? 0 : estimateTokens(output),
+      cached: cached ? 1 : 0,
+    });
+  } catch {
+    // Usage logging must never break the reader-facing action.
+  }
+}
+
 async function cachePut(db: Db, key: string, kind: string, payload: unknown) {
   await db
     .insert(schema.lookupCache)
@@ -288,6 +392,7 @@ interface Candidate {
 }
 
 async function fetchCandidates(ctx: Ctx, topics: string[]): Promise<Candidate[]> {
+  const db = ctx.db<typeof schema>();
   const out: Candidate[] = [];
   const seen = new Set<string>();
   for (const topic of topics) {
@@ -304,6 +409,8 @@ async function fetchCandidates(ctx: Ctx, topics: string[]): Promise<Candidate[]>
           }[];
         };
       };
+      await logUsage(db, "recommend_web_search", query,
+        res.content.results.map((r) => `${r.title} ${r.snippet ?? ""}`).join(" "));
       for (const r of res.content.results) {
         if (!r.url || r.is_index_page) continue;
         if (/\.pdf($|\?)/i.test(r.url)) continue;
@@ -361,16 +468,17 @@ async function refreshRecommendationsImpl(ctx: Ctx, today: string) {
         .slice(0, 24)
         .map((c, i) => `[${i}] (${c.topic}) ${c.title} — ${c.source}\n${c.snippet}`)
         .join("\n\n");
-      const curated = await ctx.inference.complete(
+      const curationPrompt =
         `You curate English long-form reading for a Chinese reader. Her level: ${profile.level}. ` +
           `Her interests: ${interests.join("、")}. She wants reading that stretches her vocabulary beyond IELTS lists toward GRE level, ` +
           `mostly in her interest areas plus one piece outside her usual core to break her information cocoon. ` +
           `From the candidate articles below, choose 5 that look like genuine free-to-read long-form essays or articles ` +
           `(skip index pages, product pages, paywall teasers, and anything that looks like SEO filler). ` +
           `Prefer variety across topics and well-known publishers (Aeon, Psyche, Knowable Magazine, Nautilus, Quanta, SAPIENS, Hakai, Works in Progress, reputable blogs by named economists); avoid mirrors, file hosts and obscure aggregators. For each pick write the Chinese introduction and why-for-her line; ` +
-          `base them only on the title and snippet given, do not invent details.\n\nCandidates:\n${list}`,
-        { schema: curationSchema },
-      );
+          `base them only on the title and snippet given, do not invent details.\n\nCandidates:\n${list}`;
+      const curated = await ctx.inference.complete(curationPrompt, { schema: curationSchema });
+      await logUsage(ctx.db<typeof schema>(), "recommend_curation",
+        curationPrompt, JSON.stringify(curated));
       const picks = curated.picks
         .filter((p) => candidates[p.index] !== undefined)
         .map((p) => ({ candidate: candidates[p.index] as Candidate, ...p }));
@@ -417,6 +525,7 @@ export const Actions = {
       documents: z.array(docSummarySchema),
       vocabTotal: z.number(),
       vocabDue: z.number(),
+      highlightCount: z.number(),
       todaySeconds: z.number(),
       weekSeconds: z.array(z.object({ date: z.string(), seconds: z.number() })),
       status: refreshStatusSchema,
@@ -431,7 +540,11 @@ export const Actions = {
         .orderBy(asc(schema.recommendations.id))
         .limit(30);
       const docs = await db.select().from(schema.documents).orderBy(desc(schema.documents.id));
-      const vocabRows = await db.select({ id: schema.vocab.id, dueDate: schema.vocab.dueDate }).from(schema.vocab);
+      const vocabRows = await db
+        .select({ id: schema.vocab.id, dueDate: schema.vocab.dueDate, lemma: schema.vocab.lemma, status: schema.vocab.status })
+        .from(schema.vocab);
+      const sets = vocabSets(vocabRows);
+      const highlightRows = await db.select({ id: schema.highlights.id }).from(schema.highlights);
       const logs = await db.select().from(schema.readingLog).orderBy(desc(schema.readingLog.date)).limit(14);
       const week: { date: string; seconds: number }[] = [];
       for (let i = 6; i >= 0; i--) {
@@ -441,10 +554,11 @@ export const Actions = {
       docs.sort((a, b) => (b.lastReadAt?.getTime() ?? 0) - (a.lastReadAt?.getTime() ?? 0));
       return {
         profile,
-        recommendations: recos.map(recoOut),
-        documents: docs.map(docSummary),
+        recommendations: recos.map((r) => recoOut(r, sets)),
+        documents: docs.map((d) => docSummary(d, sets)),
         vocabTotal: vocabRows.length,
-        vocabDue: vocabRows.filter((v) => v.dueDate <= args.today).length,
+        vocabDue: vocabRows.filter((v) => v.dueDate <= args.today && v.status !== "mastered").length,
+        highlightCount: highlightRows.length,
         todaySeconds: logs.find((l) => l.date === args.today)?.seconds ?? 0,
         weekSeconds: week,
         status: await refreshStatus(ctx, RECO_KEY),
@@ -726,15 +840,29 @@ export const Actions = {
       document: docSummarySchema.extend({
         sections: z.array(z.object({ heading: z.string(), paragraphs: z.array(z.string()) })),
       }),
-      savedWords: z.array(z.object({ lemma: z.string(), meaningZh: z.string() })),
+      savedWords: z.array(z.object({
+        lemma: z.string(), meaningZh: z.string(), kind: z.string(), status: z.string(),
+      })),
+      highlights: z.array(z.object({
+        id: z.number(), text: z.string(), note: z.string(),
+        sectionIndex: z.number(), createdAt: z.string(),
+      })),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [doc] = await db.select().from(schema.documents).where(eq(schema.documents.id, args.id));
       if (!doc) throw new Error("这本书/文章不存在了。");
       const words = await db
-        .select({ lemma: schema.vocab.lemma, meaningZh: schema.vocab.meaningZh })
+        .select({
+          lemma: schema.vocab.lemma, meaningZh: schema.vocab.meaningZh,
+          kind: schema.vocab.kind, status: schema.vocab.status,
+        })
         .from(schema.vocab);
+      const docHighlights = await db
+        .select()
+        .from(schema.highlights)
+        .where(eq(schema.highlights.documentId, args.id))
+        .orderBy(desc(schema.highlights.id));
       // Resolve page-image markers `[[img:key:<blobKey>]]` to readable URLs.
       const sections = parseSections(doc.sections);
       for (const section of sections) {
@@ -751,8 +879,12 @@ export const Actions = {
         );
       }
       return {
-        document: { ...docSummary(doc), sections },
+        document: { ...docSummary(doc, vocabSets(words)), sections },
         savedWords: words,
+        highlights: docHighlights.map((h) => ({
+          id: h.id, text: h.text, note: h.note,
+          sectionIndex: h.sectionIndex, createdAt: h.createdAt.toISOString(),
+        })),
       };
     },
   }),
@@ -855,15 +987,16 @@ export const Actions = {
       let data: Record<string, string>;
       if (cached) {
         data = cached;
+        await logUsage(db, "lookup_word", args.word, "", true);
       } else {
-        const result = await ctx.inference.complete(
+        const prompt =
           `A Chinese reader (level: ${profile.level}) is reading English and tapped the word/phrase "${args.word}"` +
             (args.sentence ? ` in this sentence: "${args.sentence}"` : "") +
             `. Explain the meaning that fits THIS context (not a list of all dictionary senses). ` +
             `Give: the dictionary lemma, IPA phonetic, part of speech, a concise Chinese meaning for this context, ` +
             `a simple-English explanation using words easier than the target word, one natural example sentence using the word ` +
-            `(different from the source sentence) with its Chinese translation, and a common collocation or usage note in Chinese (short).`,
-          {
+            `(different from the source sentence) with its Chinese translation, and a common collocation or usage note in Chinese (short).`;
+        const result = await ctx.inference.complete(prompt, {
             schema: z.object({
               lemma: z.string(),
               phonetic: z.string(),
@@ -877,6 +1010,7 @@ export const Actions = {
           },
         );
         data = { ...result };
+        await logUsage(db, "lookup_word", prompt, JSON.stringify(result));
         await cachePut(db, key, "word", data);
       }
       const lemma = (data.lemma ?? args.word).toLowerCase();
@@ -916,14 +1050,17 @@ export const Actions = {
         structureZh: string;
         keyWords: { word: string; meaningZh: string }[];
       } | null;
-      if (cached) return cached;
-      const result = await ctx.inference.complete(
+      if (cached) {
+        await logUsage(db, "explain_sentence", args.sentence, "", true);
+        return cached;
+      }
+      const prompt =
         `A Chinese reader (level: ${profile.level}) finds this English sentence hard:\n"${args.sentence}"\n\n` +
           `Provide: a natural, accurate Chinese translation; a simplified-English rewrite that keeps the full meaning ` +
           `but uses clearer structure (split into shorter sentences if needed); a brief Chinese structure breakdown ` +
           `(main clause, modifiers, what refers to what — keep it practical, not grammar jargon for its own sake); ` +
-          `and 2-4 key words or phrases from the sentence worth learning, each with its Chinese meaning in this context.`,
-        {
+          `and 2-4 key words or phrases from the sentence worth learning, each with its Chinese meaning in this context.`;
+      const result = await ctx.inference.complete(prompt, {
           schema: z.object({
             translationZh: z.string(),
             simplifiedEn: z.string(),
@@ -932,6 +1069,7 @@ export const Actions = {
           }),
         },
       );
+      await logUsage(db, "explain_sentence", prompt, JSON.stringify(result));
       await cachePut(db, key, "sentence", result);
       return result;
     },
@@ -945,12 +1083,17 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const key = `para:${hashKey(args.paragraph)}`;
       const cached = (await cacheGet(db, key)) as { translationZh: string } | null;
-      if (cached) return cached;
-      const result = await ctx.inference.complete(
+      if (cached) {
+        await logUsage(db, "translate_paragraph", args.paragraph, "", true);
+        return cached;
+      }
+      const prompt =
         `Translate this English paragraph into natural, fluent Chinese. Keep names and terms accurate; ` +
-          `do not add commentary.\n\n"${args.paragraph}"`,
-        { schema: z.object({ translationZh: z.string() }) },
-      );
+        `do not add commentary.\n\n"${args.paragraph}"`;
+      const result = await ctx.inference.complete(prompt, {
+        schema: z.object({ translationZh: z.string() }),
+      });
+      await logUsage(db, "translate_paragraph", prompt, JSON.stringify(result));
       await cachePut(db, key, "paragraph", result);
       return result;
     },
@@ -992,6 +1135,8 @@ export const Actions = {
           contextSentence: args.contextSentence,
           sourceTitle: args.sourceTitle,
           documentId: args.documentId,
+          kind: lemma.includes(" ") ? "phrase" : "word",
+          status: "new",
           intervalDays: 1,
           dueDate: addDays(args.today, 1),
         })
@@ -1014,13 +1159,13 @@ export const Actions = {
       const all = await db.select().from(schema.vocab).orderBy(asc(schema.vocab.dueDate), desc(schema.vocab.id));
       const q = args.search.trim().toLowerCase();
       const filtered = all.filter((w) => {
-        if (args.dueOnly && w.dueDate > args.today) return false;
+        if (args.dueOnly && (w.dueDate > args.today || w.status === "mastered")) return false;
         if (q && !w.lemma.includes(q) && !w.meaningZh.includes(q)) return false;
         return true;
       });
       return {
         words: filtered.map(vocabOut),
-        dueCount: all.filter((w) => w.dueDate <= args.today).length,
+        dueCount: all.filter((w) => w.dueDate <= args.today && w.status !== "mastered").length,
         total: all.length,
       };
     },
@@ -1049,9 +1194,13 @@ export const Actions = {
         interval = Math.min(180, Math.max(2, Math.round(row.intervalDays * 2.2)));
       }
       const due = addDays(args.today, interval);
+      const status =
+        args.grade === "forgot" ? "new"
+        : args.grade === "remembered" && interval >= 30 ? "mastered"
+        : "learning";
       await db
         .update(schema.vocab)
-        .set({ intervalDays: interval, reps: row.reps + 1, lapses, dueDate: due, updatedAt: new Date() })
+        .set({ intervalDays: interval, reps: row.reps + 1, lapses, dueDate: due, status, updatedAt: new Date() })
         .where(eq(schema.vocab.id, args.id));
       ctx.invalidateQueries();
       return { nextDueDate: due, intervalDays: interval };
@@ -1090,6 +1239,238 @@ export const Actions = {
         )
         .join("\n");
       return { tsv, count: rows.length };
+    },
+  }),
+
+
+  setInlineGloss: defineAction({
+    description: "Turns the in-text short Chinese gloss above saved words on or off.",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ inlineGloss: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureProfile(db);
+      await db.update(schema.profile)
+        .set({ inlineGloss: args.enabled ? 1 : 0 })
+        .where(eq(schema.profile.id, 1));
+      ctx.invalidateQueries();
+      return { inlineGloss: args.enabled };
+    },
+  }),
+
+  setVocabStatus: defineAction({
+    description: "Marks a word or phrase as 生 (new), 学 (learning) or 熟 (mastered); mastered items stop highlighting and leave the review queue.",
+    request: z.object({
+      id: z.number().int(),
+      status: z.enum(["new", "learning", "mastered"]),
+      today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({ ok: z.boolean(), status: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const patch: { status: "new" | "learning" | "mastered"; dueDate?: string; updatedAt: Date } = {
+        status: args.status, updatedAt: new Date(),
+      };
+      // Un-mastering brings it back into review tomorrow; marking 熟 parks it far out.
+      if (args.status === "mastered") patch.dueDate = addDays(args.today, 365);
+      if (args.status === "new") patch.dueDate = addDays(args.today, 1);
+      await db.update(schema.vocab).set(patch).where(eq(schema.vocab.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, status: args.status };
+    },
+  }),
+
+  addHighlight: defineAction({
+    description: "Saves a highlighted passage (划线) with an optional note, keeping its source for Obsidian export.",
+    request: z.object({
+      documentId: z.number().int().nullable().default(null),
+      documentTitle: z.string().max(500).default(""),
+      sourceUrl: z.string().max(2000).default(""),
+      text: z.string().trim().min(1).max(4000),
+      note: z.string().max(2000).default(""),
+      sectionIndex: z.number().int().min(0).default(0),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.insert(schema.highlights).values({
+        documentId: args.documentId,
+        documentTitle: args.documentTitle,
+        sourceUrl: args.sourceUrl,
+        text: args.text,
+        note: args.note,
+        sectionIndex: args.sectionIndex,
+      }).returning();
+      ctx.invalidateQueries();
+      return { id: row?.id ?? 0 };
+    },
+  }),
+
+  updateHighlightNote: defineAction({
+    description: "Edits the note attached to a highlight.",
+    request: z.object({ id: z.number().int(), note: z.string().max(2000) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.highlights)
+        .set({ note: args.note })
+        .where(eq(schema.highlights.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteHighlight: defineAction({
+    description: "Removes a highlight and its note.",
+    request: z.object({ id: z.number().int() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.highlights).where(eq(schema.highlights.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  exportObsidian: defineAction({
+    description: "Exports all highlights and notes as an Obsidian-ready Markdown file grouped by source, with links and dates.",
+    request: z.object({ today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }),
+    response: z.object({ markdown: z.string(), count: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.highlights)
+        .orderBy(asc(schema.highlights.documentTitle), asc(schema.highlights.id));
+      const lines: string[] = [
+        "---",
+        "tags: [lexlume, 划线笔记]",
+        `exported: ${args.today}`,
+        "---",
+        "",
+        "# Lexlume 阅光 · 划线笔记",
+        "",
+      ];
+      let currentTitle = "";
+      for (const h of rows) {
+        const title = h.documentTitle || "未命名来源";
+        if (title !== currentTitle) {
+          currentTitle = title;
+          lines.push(`## ${title}`, "");
+          if (h.sourceUrl) lines.push(`来源：${h.sourceUrl}`, "");
+        }
+        const date = h.createdAt.toISOString().slice(0, 10);
+        for (const para of h.text.split(/\n+/)) lines.push(`> ${para}`);
+        lines.push("");
+        if (h.note.trim()) lines.push(`笔记：${h.note.trim()}`, "");
+        lines.push(`— ${date}`, "");
+      }
+      if (rows.length === 0) lines.push("（还没有划线。读文章时选中句子或点段落旁的「划线」即可保存。）", "");
+      return { markdown: lines.join("\n"), count: rows.length };
+    },
+  }),
+
+  generateReviewPassage: defineAction({
+    description:
+      "Generates a short themed passage weaving in this week's new words and phrases, plus a cloze version with blanks for self-testing.",
+    request: z.object({ today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }),
+    response: z.object({
+      title: z.string(),
+      passage: z.string(),
+      cloze: z.string(),
+      translationZh: z.string(),
+      answers: z.array(z.object({ word: z.string(), meaningZh: z.string() })),
+      wordCount: z.number(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const profile = profileOut(await ensureProfile(db));
+      const all = await db.select().from(schema.vocab).orderBy(desc(schema.vocab.id));
+      const weekAgo = addDays(args.today, -7);
+      const thisWeek = all.filter(
+        (w) => w.status !== "mastered" && w.createdAt.toISOString().slice(0, 10) >= weekAgo,
+      );
+      const pool = (thisWeek.length >= 4 ? thisWeek : all.filter((w) => w.status !== "mastered"))
+        .slice(0, 10);
+      if (pool.length < 4) {
+        return {
+          title: "", passage: "", cloze: "", translationZh: "", answers: [],
+          wordCount: pool.length,
+          error: "生词还不够 4 个。先读一篇文章，存几个生词或短语，再来生成复习短文。",
+        };
+      }
+      const wordList = pool.map((w, i) => `${i + 1}. ${w.lemma} — ${w.meaningZh}`).join("\n");
+      const prompt =
+        `Write a short English passage (200-260 words) for a Chinese reader (level: ${profile.level}) ` +
+          `whose interests are: ${profile.interests.join("、")}. Theme it around one of her interests ` +
+          `(finance/economics if it fits the words naturally). The passage MUST use each of these ` +
+          `target words/phrases exactly once, in a natural form (inflection allowed), and otherwise ` +
+          `stay readable at her level:\n${wordList}\n\n` +
+          `Also produce: a cloze version of the SAME passage where each target word/phrase is replaced ` +
+          `by a numbered blank like ____(1) ____(2) in order of appearance; the answers list in that ` +
+          `same blank order giving the exact form used in the passage and its Chinese meaning; a short ` +
+          `Chinese title; and a natural Chinese translation of the full passage.`;
+      const result = await ctx.inference.complete(prompt, {
+          schema: z.object({
+            title: z.string(),
+            passage: z.string(),
+            cloze: z.string(),
+            translationZh: z.string(),
+            answers: z.array(z.object({ word: z.string(), meaningZh: z.string() })).max(12),
+          }),
+        },
+      );
+      await logUsage(db, "review_passage", prompt, JSON.stringify(result));
+      return { ...result, wordCount: pool.length, error: null };
+    },
+  }),
+
+
+  usageStats: defineAction({
+    description:
+      "Summarizes recorded AI usage (calls, estimated input/output tokens, cache hits) per action over the last N days, for cost estimation.",
+    request: z.object({ days: z.number().int().min(1).max(365).default(30) }),
+    response: z.object({
+      rows: z.array(z.object({
+        action: z.string(),
+        calls: z.number(),
+        cachedCalls: z.number(),
+        estInputTokens: z.number(),
+        estOutputTokens: z.number(),
+        avgInputTokens: z.number(),
+        avgOutputTokens: z.number(),
+      })),
+      totalCalls: z.number(),
+      sinceDays: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const since = new Date(Date.now() - args.days * 86400000);
+      const all = await db.select().from(schema.aiUsage).orderBy(desc(schema.aiUsage.id)).limit(20000);
+      const rows = all.filter((r) => r.createdAt >= since);
+      const byAction = new Map<string, typeof rows>();
+      for (const r of rows) {
+        const list = byAction.get(r.action) ?? [];
+        list.push(r);
+        byAction.set(r.action, list);
+      }
+      return {
+        rows: [...byAction.entries()].map(([action, list]) => {
+          const paid = list.filter((r) => r.cached === 0);
+          const inTok = paid.reduce((n, r) => n + r.estInputTokens, 0);
+          const outTok = paid.reduce((n, r) => n + r.estOutputTokens, 0);
+          return {
+            action,
+            calls: list.length,
+            cachedCalls: list.length - paid.length,
+            estInputTokens: inTok,
+            estOutputTokens: outTok,
+            avgInputTokens: paid.length ? Math.round(inTok / paid.length) : 0,
+            avgOutputTokens: paid.length ? Math.round(outTok / paid.length) : 0,
+          };
+        }).sort((a, b) => b.calls - a.calls),
+        totalCalls: rows.length,
+        sinceDays: args.days,
+      };
     },
   }),
 

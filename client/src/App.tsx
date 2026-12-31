@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -11,9 +11,19 @@ import {
   ExternalLink,
   GraduationCap,
   Home,
+  Check,
+  Eye,
+  EyeOff,
   Library,
   Loader2,
+  Pause,
+  PenLine,
+  Play,
   Plus,
+  Radio,
+  SkipBack,
+  SkipForward,
+  Square,
   RefreshCw,
   Search,
   Settings,
@@ -97,6 +107,45 @@ function sentenceOf(paragraph: string, word: string): string {
 
 function normalizeToken(token: string): string {
   return token.toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, "");
+}
+
+function shortGloss(meaningZh: string): string {
+  const first = meaningZh
+    .replace(/^[a-z]+\.\s*/i, "")
+    .split(/[；;，,、/]/)[0]
+    ?.trim() ?? "";
+  return first.length > 7 ? `${first.slice(0, 7)}…` : first;
+}
+
+function statusLabel(status: string): string {
+  return status === "mastered" ? "已掌握" : status === "learning" ? "学习中" : "生词";
+}
+
+function downloadText(filename: string, text: string, type: string) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// 预估生词率徽章：结合生词本覆盖与词长分布估算，读前判断啃不啃得动。
+function DifficultyBadge(props: { rate: number | null; tier: string }) {
+  if (props.rate === null || !props.tier) return null;
+  const color =
+    props.tier === "轻松" || props.tier === "适中"
+      ? "bg-[var(--surface-alt)] text-[var(--accent)]"
+      : "bg-[var(--amber-bg)] text-[var(--amber)]";
+  return (
+    <span
+      className={`rounded-full px-2 py-0.5 font-medium ${color}`}
+      title="按你的生词本覆盖和词长分布估算；2%–4% 是精读的舒适区"
+    >
+      生词率约 {props.rate}% · {props.tier}（预估）
+    </span>
+  );
 }
 
 function wordVariants(lemma: string): string[] {
@@ -568,7 +617,8 @@ function RecoMeta({ reco }: { reco: Reco }) {
       </span>
       <span>{reco.source}</span>
       <span>· 约 {reco.readMinutes} 分钟</span>
-      {reco.difficulty && <span>· {reco.difficulty}（估计）</span>}
+      <DifficultyBadge rate={reco.unknownRate} tier={reco.difficultyTier} />
+      {reco.unknownRate === null && reco.difficulty && <span>· {reco.difficulty}（估计）</span>}
     </p>
   );
 }
@@ -732,6 +782,11 @@ function ShelfView(props: {
                 {doc.author ? ` · ${doc.author}` : ""} · {doc.wordCount.toLocaleString()} 词
                 {doc.sectionCount > 1 ? ` · ${doc.sectionCount} 章` : ""}
               </p>
+              {doc.unknownRate !== null && (
+                <p className="mt-1.5 flex text-xs">
+                  <DifficultyBadge rate={doc.unknownRate} tier={doc.difficultyTier} />
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => props.onOpenDoc(doc.id)}
@@ -818,6 +873,11 @@ function Reader(props: {
   const [wordCard, setWordCard] = useState<{ word: string; sentence: string } | null>(null);
   const [sentenceCard, setSentenceCard] = useState<string | null>(null);
   const [selectedPara, setSelectedPara] = useState<number | null>(null);
+  const [inlineGloss, setInlineGloss] = useState(props.profile.inlineGloss);
+  const [selection, setSelection] = useState<{ text: string; pIdx: number } | null>(null);
+  const [selectionNote, setSelectionNote] = useState("");
+  const [showHighlights, setShowHighlights] = useState(false);
+  const [readerNotice, setReaderNotice] = useState("");
   const [paraTranslation, setParaTranslation] = useState<Record<number, string>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const restoredRef = useRef(false);
@@ -849,12 +909,59 @@ function Reader(props: {
   const activeSection = sections[Math.min(currentSection, Math.max(0, sections.length - 1))];
 
   const savedMap = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { gloss: string; status: string }>();
     for (const w of data?.savedWords ?? []) {
-      for (const v of wordVariants(w.lemma)) map.set(v, w.meaningZh);
+      if (w.kind === "phrase") continue;
+      for (const v of wordVariants(w.lemma))
+        map.set(v, { gloss: w.meaningZh, status: w.status });
     }
     return map;
   }, [data?.savedWords]);
+
+  const phraseList = useMemo(
+    () =>
+      (data?.savedWords ?? [])
+        .filter((w) => w.kind === "phrase" && w.status !== "mastered")
+        .map((w) => ({ lemma: w.lemma, gloss: w.meaningZh, status: w.status, words: w.lemma.split(/\s+/) }))
+        .sort((a, b) => b.words.length - a.words.length),
+    [data?.savedWords],
+  );
+
+  const glossToggle = useMutation({
+    mutationFn: (enabled: boolean) => api.setInlineGloss({ enabled }),
+    onError: () => {},
+  });
+  const addHighlight = useMutation({
+    mutationFn: (args: { text: string; note: string }) =>
+      api.addHighlight({
+        documentId: props.docId,
+        documentTitle: data?.document.title ?? "",
+        sourceUrl: data?.document.sourceUrl ?? "",
+        text: args.text,
+        note: args.note,
+        sectionIndex: currentSection,
+      }),
+    onSuccess: () => {
+      setReaderNotice("已划线保存。点右上角「划线」可加笔记或导出到 Obsidian。");
+      void queryClient.invalidateQueries({ queryKey: ["document", props.docId] });
+      void queryClient.invalidateQueries({ queryKey: ["home"] });
+    },
+    onError: () => setReaderNotice("划线保存失败，再试一次。"),
+  });
+
+  const captureSelection = () => {
+    window.setTimeout(() => {
+      const sel = window.getSelection();
+      const text = sel?.toString().replace(/\s+/g, " ").trim() ?? "";
+      if (!sel || text.length < 2 || text.length > 600 || !/[a-zA-Z]/.test(text)) return;
+      const node = sel.anchorNode;
+      const el = node instanceof Element ? node : node?.parentElement;
+      const paraEl = el?.closest("[data-pidx]");
+      const pIdx = paraEl ? Number(paraEl.getAttribute("data-pidx")) : 0;
+      setSelection({ text, pIdx });
+      setSelectionNote("");
+    }, 60);
+  };
 
   // Restore scroll position once.
   useEffect(() => {
@@ -938,6 +1045,89 @@ function Reader(props: {
     );
   }
 
+  // Token renderer: saved phrases match as a unit, saved words carry an
+  // inline gloss (行内小释义) when enabled, mastered words render plain.
+  const renderTokens = (paragraph: string) => {
+    const tokens = paragraph.split(/(\s+)/);
+    const out: ReactNode[] = [];
+    const glossNode = (
+      key: number, display: string, gloss: string, status: string,
+      onTap: () => void, label: string,
+    ) => {
+      const cls = status === "learning" ? "learning-word" : "saved-word";
+      const inner = (
+        <span
+          role="button" tabIndex={0} aria-label={label} className={cls}
+          title={gloss}
+          onClick={onTap}
+          onKeyDown={(e) => { if (e.key === "Enter") onTap(); }}
+        >
+          {display}
+        </span>
+      );
+      return inlineGloss && shortGloss(gloss) ? (
+        <ruby key={key} className="inline-gloss">
+          {inner}
+          <rt>{shortGloss(gloss)}</rt>
+        </ruby>
+      ) : (
+        <span key={key}>{inner}</span>
+      );
+    };
+    let i = 0;
+    while (i < tokens.length) {
+      const token = tokens[i] ?? "";
+      if (/^\s+$/.test(token)) { out.push(<span key={i}> </span>); i++; continue; }
+      // Phrase match across following word tokens.
+      let matched = false;
+      for (const phrase of phraseList) {
+        const n = phrase.words.length;
+        const wordIdx: number[] = [];
+        let k = i;
+        while (wordIdx.length < n && k < tokens.length) {
+          if (!/^\s+$/.test(tokens[k] ?? "")) wordIdx.push(k);
+          k++;
+        }
+        if (wordIdx.length < n) continue;
+        const joined = wordIdx.map((idx) => normalizeToken(tokens[idx] ?? "")).join(" ");
+        if (joined === phrase.lemma) {
+          const end = (wordIdx[n - 1] ?? i) + 1;
+          const display = tokens.slice(i, end).join("");
+          out.push(glossNode(i, display, phrase.gloss, phrase.status,
+            () => setWordCard({ word: phrase.lemma, sentence: sentenceOf(paragraph, phrase.words[0] ?? phrase.lemma) }),
+            `查短语 ${phrase.lemma}`));
+          i = end;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+      const norm = normalizeToken(token);
+      if (!/^[a-z][a-z'-]*$/.test(norm)) { out.push(<span key={i}>{token}</span>); i++; continue; }
+      const saved = savedMap.get(norm);
+      if (saved && saved.status !== "mastered") {
+        out.push(glossNode(i, token, saved.gloss, saved.status,
+          () => setWordCard({ word: norm, sentence: sentenceOf(paragraph, norm) }),
+          `查词 ${norm}`));
+      } else {
+        out.push(
+          <span
+            key={i} role="button" tabIndex={0} aria-label={`查词 ${norm}`}
+            className="tap-word"
+            onClick={() => setWordCard({ word: norm, sentence: sentenceOf(paragraph, norm) })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") setWordCard({ word: norm, sentence: sentenceOf(paragraph, norm) });
+            }}
+          >
+            {token}
+          </span>,
+        );
+      }
+      i++;
+    }
+    return out;
+  };
+
   const isLastSection = currentSection >= sections.length - 1;
 
   return (
@@ -975,8 +1165,8 @@ function Reader(props: {
             A+
           </button>
         </div>
-        <div className="mx-auto mt-1 flex max-w-4xl items-center justify-center gap-2">
-          <div className="flex rounded-full bg-[var(--surface-alt)] p-1 text-sm">
+        <div className="mx-auto mt-1 flex max-w-4xl items-center justify-start gap-2 overflow-x-auto whitespace-nowrap sm:justify-center">
+          <div className="flex shrink-0 rounded-full bg-[var(--surface-alt)] p-1 text-sm">
             <button
               type="button"
               aria-label="点词查义模式"
@@ -994,8 +1184,33 @@ function Reader(props: {
               拆长难句
             </button>
           </div>
-          <span className="hidden text-xs text-[var(--dim)] sm:block">
-            {mode === "word" ? "点任意单词看语境释义，黄色的是你存过的生词" : "点任意句子看翻译与结构拆解"}
+          <button
+            type="button"
+            aria-label={inlineGloss ? "关闭行内小释义" : "打开行内小释义"}
+            aria-pressed={inlineGloss}
+            onClick={() => {
+              const next = !inlineGloss;
+              setInlineGloss(next);
+              glossToggle.mutate(next);
+            }}
+            className={`flex items-center gap-1 rounded-full px-3 py-1.5 text-sm ${
+              inlineGloss ? "bg-[var(--amber-bg)] font-semibold text-[var(--amber)]" : "bg-[var(--surface-alt)] text-[var(--dim)]"
+            }`}
+          >
+            {inlineGloss ? <Eye size={15} /> : <EyeOff size={15} />} 行内释义
+          </button>
+          <button
+            type="button"
+            aria-label="查看划线笔记"
+            onClick={() => setShowHighlights((v) => !v)}
+            className="flex items-center gap-1 rounded-full bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]"
+          >
+            <PenLine size={15} /> 划线{data.highlights.length ? `（${data.highlights.length}）` : ""}
+          </button>
+          <span className="hidden text-xs text-[var(--dim)] lg:block">
+            {mode === "word"
+              ? "点词看释义；划选短语可收藏，划选句子可划线"
+              : "点任意句子看翻译与结构拆解"}
           </span>
         </div>
       </header>
@@ -1008,7 +1223,11 @@ function Reader(props: {
             // Lightweight position save, throttled by the 30s timer as well.
           }}
         >
-          <article className="mx-auto max-w-[42rem] px-5 pb-24 pt-6 md:px-8">
+          <article
+            className="mx-auto max-w-[42rem] px-5 pb-24 pt-6 md:px-8"
+            onMouseUp={captureSelection}
+            onTouchEnd={captureSelection}
+          >
             {currentSection === 0 && (
               <>
                 <h1 className="font-reading text-3xl font-bold leading-tight md:text-4xl">
@@ -1032,13 +1251,29 @@ function Reader(props: {
                 </p>
               </>
             )}
+            {currentSection === 0 && data.document.unknownRate !== null && (
+              <p className="mt-2 flex text-xs">
+                <DifficultyBadge rate={data.document.unknownRate} tier={data.document.difficultyTier} />
+              </p>
+            )}
+            {readerNotice && (
+              <p role="status" className="font-ui mt-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-alt)] px-4 py-2.5 text-sm">
+                <span>{readerNotice}</span>
+                <button type="button" aria-label="关闭提示" onClick={() => setReaderNotice("")}>
+                  <X size={15} />
+                </button>
+              </p>
+            )}
             {activeSection.heading && (
               <h2 className="font-reading mb-4 mt-8 text-2xl font-bold">{activeSection.heading}</h2>
             )}
 
             <div
               className="font-reading mt-6"
-              style={{ fontSize: `${fontSize}px`, lineHeight: props.profile.lineHeightPct / 100 }}
+              style={{
+                fontSize: `${fontSize}px`,
+                lineHeight: props.profile.lineHeightPct / 100 + (inlineGloss ? 0.45 : 0),
+              }}
             >
               {activeSection.paragraphs.map((paragraph, pIdx) =>
                 paragraph.startsWith("[[imgurl:") ? (
@@ -1051,7 +1286,7 @@ function Reader(props: {
                     />
                   </div>
                 ) : (
-                <div key={pIdx} className="mb-5">
+                <div key={pIdx} data-pidx={pIdx} className="mb-5">
                   <p>
                     {mode === "sentence"
                       ? splitSentences(paragraph).map((sentence, sIdx) => (
@@ -1067,32 +1302,7 @@ function Reader(props: {
                             </button>{" "}
                           </span>
                         ))
-                      : paragraph.split(/(\s+)/).map((token, tIdx) => {
-                          if (/^\s+$/.test(token)) return <span key={tIdx}> </span>;
-                          const norm = normalizeToken(token);
-                          const isWord = /^[a-z][a-z'-]*$/.test(norm);
-                          if (!isWord) return <span key={tIdx}>{token}</span>;
-                          const gloss = savedMap.get(norm);
-                          return (
-                            <span
-                              key={tIdx}
-                              role="button"
-                              tabIndex={0}
-                              aria-label={`查词 ${norm}`}
-                              className={gloss ? "saved-word" : "tap-word"}
-                              title={gloss ?? undefined}
-                              onClick={() =>
-                                setWordCard({ word: norm, sentence: sentenceOf(paragraph, norm) })
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter")
-                                  setWordCard({ word: norm, sentence: sentenceOf(paragraph, norm) });
-                              }}
-                            >
-                              {token}
-                            </span>
-                          );
-                        })}
+                      : renderTokens(paragraph)}
                   </p>
 
                   <div className="font-ui mt-1 flex items-center gap-3 text-[13px]">
@@ -1131,6 +1341,14 @@ function Reader(props: {
                       className="py-1 text-[var(--dim)]"
                     >
                       拆句
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`划线保存第 ${pIdx + 1} 段`}
+                      onClick={() => addHighlight.mutate({ text: paragraph, note: "" })}
+                      className="flex items-center gap-1 py-1 text-[var(--dim)]"
+                    >
+                      <PenLine size={14} /> 划线本段
                     </button>
                   </div>
                   {selectedPara === pIdx && (
@@ -1213,6 +1431,16 @@ function Reader(props: {
         </div>
 
         {/* Word / sentence panel: side panel on iPad, bottom sheet on phone */}
+        {showHighlights && !wordCard && !sentenceCard && (
+          <aside className="fixed inset-x-0 bottom-0 z-30 max-h-[72vh] overflow-y-auto rounded-t-3xl border-t border-[var(--border)] bg-[var(--surface)] p-5 pb-safe shadow-2xl md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-l md:border-t-0 md:shadow-none">
+            <HighlightsPanel
+              docId={props.docId}
+              today={props.today}
+              highlights={data.highlights}
+              onClose={() => setShowHighlights(false)}
+            />
+          </aside>
+        )}
         {(wordCard || sentenceCard) && (
           <aside className="fixed inset-x-0 bottom-0 z-30 max-h-[72vh] overflow-y-auto rounded-t-3xl border-t border-[var(--border)] bg-[var(--surface)] p-5 pb-safe shadow-2xl md:static md:max-h-none md:w-96 md:shrink-0 md:rounded-none md:border-l md:border-t-0 md:shadow-none">
             {wordCard && (
@@ -1239,6 +1467,162 @@ function Reader(props: {
             )}
           </aside>
         )}
+      </div>
+
+      {selection && (
+        <div className="fixed inset-x-3 bottom-3 z-40 mx-auto max-w-2xl rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3 pb-safe shadow-2xl">
+          <p className="font-reading line-clamp-2 text-sm leading-6">“{selection.text}”</p>
+          <input
+            aria-label="划线笔记（可选）"
+            value={selectionNote}
+            onChange={(e) => setSelectionNote(e.target.value)}
+            {...FIELDS.addHighlight.note}
+            placeholder="给这条划线加个笔记（可选）"
+            className="mt-2 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm outline-none"
+          />
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                addHighlight.mutate({ text: selection.text, note: selectionNote.trim() });
+                setSelection(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+              className="flex items-center gap-1 rounded-xl bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]"
+            >
+              <PenLine size={16} /> 划线保存
+            </button>
+            {selection.text.split(/\s+/).length <= 6 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const phrase = selection.text.replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, "").toLowerCase();
+                  const para = activeSection.paragraphs[selection.pIdx] ?? selection.text;
+                  setWordCard({ word: phrase, sentence: sentenceOf(para, phrase.split(" ")[0] ?? phrase) });
+                  setSelection(null);
+                }}
+                className="flex items-center gap-1 rounded-xl border border-[var(--border)] px-4 py-2.5 font-medium"
+              >
+                <Bookmark size={16} /> 查义并收藏短语
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSentenceCard(selection.text);
+                  setSelection(null);
+                }}
+                className="rounded-xl border border-[var(--border)] px-4 py-2.5 font-medium"
+              >
+                拆解这句
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="取消划选"
+              onClick={() => {
+                setSelection(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+              className="ml-auto rounded-xl px-3 py-2.5 text-[var(--dim)]"
+            >
+              <X size={18} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HighlightsPanel(props: {
+  docId: number;
+  today: string;
+  highlights: { id: number; text: string; note: string; sectionIndex: number; createdAt: string }[];
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [notes, setNotes] = useState<Record<number, string>>({});
+  const [exportNote, setExportNote] = useState("");
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["document", props.docId] });
+    void queryClient.invalidateQueries({ queryKey: ["home"] });
+  };
+  const saveNote = useMutation({
+    mutationFn: (args: { id: number; note: string }) => api.updateHighlightNote(args),
+    onSuccess: refresh,
+    onError: () => {},
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteHighlight({ id }),
+    onSuccess: refresh,
+    onError: () => {},
+  });
+  const exportMd = useMutation({
+    mutationFn: () => api.exportObsidian({ today: props.today }),
+    onSuccess: (res) => {
+      downloadText(`Lexlume划线笔记-${props.today}.md`, res.markdown, "text/markdown;charset=utf-8");
+      setExportNote(`已导出全部 ${res.count} 条划线，放进 Obsidian 仓库即可。`);
+    },
+    onError: () => setExportNote("导出失败，再试一次。"),
+  });
+
+  return (
+    <div>
+      <div className="flex items-start justify-between gap-3">
+        <p className="font-semibold text-[var(--accent)]">本书划线（{props.highlights.length}）</p>
+        <button type="button" aria-label="关闭划线面板" onClick={props.onClose} className="rounded-lg p-2">
+          <X size={20} />
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={() => exportMd.mutate()}
+        className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)]"
+      >
+        <Download size={17} /> 导出全部划线到 Obsidian（.md）
+      </button>
+      {exportNote && <p role="status" className="mt-2 text-sm text-[var(--dim)]">{exportNote}</p>}
+      {props.highlights.length === 0 && (
+        <p className="mt-4 text-sm leading-6 text-[var(--dim)]">
+          还没有划线。读的时候划选一句话点「划线保存」，或点段落旁的「划线本段」；笔记和出处会一起导出成 Obsidian Markdown。
+        </p>
+      )}
+      <div className="mt-4 flex flex-col gap-4">
+        {props.highlights.map((h) => (
+          <article key={h.id} className="border-l-[3px] border-[var(--amber)] pl-3">
+            <p className="font-reading leading-6">{h.text}</p>
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              第 {h.sectionIndex + 1} 章 · {h.createdAt.slice(0, 10)}
+            </p>
+            <textarea
+              aria-label="划线笔记"
+              value={notes[h.id] ?? h.note}
+              onChange={(e) => setNotes((prev) => ({ ...prev, [h.id]: e.target.value }))}
+              {...FIELDS.updateHighlightNote.note}
+              placeholder="写点笔记…"
+              rows={2}
+              className="mt-2 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm outline-none"
+            />
+            <div className="mt-1 flex gap-2">
+              <button
+                type="button"
+                onClick={() => saveNote.mutate({ id: h.id, note: notes[h.id] ?? h.note })}
+                className="rounded-lg bg-[var(--surface-alt)] px-3 py-1.5 text-sm font-medium"
+              >
+                保存笔记
+              </button>
+              <button
+                type="button"
+                aria-label="删除这条划线"
+                onClick={() => del.mutate(h.id)}
+                className="flex items-center gap-1 rounded-lg px-3 py-1.5 text-sm text-red-600"
+              >
+                <Trash2 size={14} /> 删除
+              </button>
+            </div>
+          </article>
+        ))}
       </div>
     </div>
   );
@@ -1291,6 +1675,11 @@ function WordPanel(props: {
       <div className="flex items-start justify-between gap-3">
         <div>
           <p className="font-reading text-3xl font-bold">{data?.lemma ?? props.word}</p>
+          {props.word.includes(" ") && (
+            <span className="mt-1 inline-block rounded-full bg-[var(--amber-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--amber)]">
+              短语 / 搭配
+            </span>
+          )}
           <p className="mt-1 text-sm text-[var(--dim)]">
             {data?.phonetic} {data?.pos}
           </p>
@@ -1345,7 +1734,11 @@ function WordPanel(props: {
             }`}
           >
             {isSaved ? <BookmarkCheck size={18} /> : <Bookmark size={18} />}
-            {isSaved ? "已在生词本（文中会高亮提醒）" : "加入生词本"}
+            {isSaved
+              ? "已在生词本（文中会高亮提醒）"
+              : props.word.includes(" ")
+                ? "收藏这个短语到生词本"
+                : "加入生词本"}
           </button>
         </>
       )}
@@ -1433,9 +1826,7 @@ function SentencePanel(props: {
 // ---------------------------------------------------------------------------
 
 function masteryLabel(word: VocabWord): string {
-  if (word.reps === 0) return "新词";
-  if (word.intervalDays >= 30) return "已掌握";
-  return "复习中";
+  return statusLabel(word.status);
 }
 
 function VocabView(props: {
@@ -1456,6 +1847,23 @@ function VocabView(props: {
       void queryClient.invalidateQueries({ queryKey: ["vocab"] });
       void queryClient.invalidateQueries({ queryKey: ["home"] });
     },
+    onError: () => {},
+  });
+  const setStatus = useMutation({
+    mutationFn: (args: { id: number; status: "new" | "learning" | "mastered" }) =>
+      api.setVocabStatus({ ...args, today: props.today }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["vocab"] });
+      void queryClient.invalidateQueries({ queryKey: ["home"] });
+      void queryClient.invalidateQueries({ queryKey: ["vocab-due"] });
+      void queryClient.invalidateQueries({ queryKey: ["vocab-radio"] });
+    },
+    onError: () => {},
+  });
+  const exportObsidian = useMutation({
+    mutationFn: () => api.exportObsidian({ today: props.today }),
+    onSuccess: (res) =>
+      downloadText(`Lexlume划线笔记-${props.today}.md`, res.markdown, "text/markdown;charset=utf-8"),
     onError: () => {},
   });
   const exportWords = useMutation({
@@ -1483,6 +1891,13 @@ function VocabView(props: {
           </p>
         </div>
         <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => exportObsidian.mutate()}
+            className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 font-medium"
+          >
+            <PenLine size={16} /> 划线导出 Obsidian
+          </button>
           <button
             type="button"
             onClick={() => exportWords.mutate()}
@@ -1514,6 +1929,8 @@ function VocabView(props: {
         />
       </label>
 
+      <WordRadio today={props.today} />
+
       {vocab.isPending && <p className="py-10 text-[var(--dim)]">加载中…</p>}
       {vocab.data && words.length === 0 && (
         <section className="mt-6 rounded-2xl bg-[var(--surface)] p-6 text-center">
@@ -1536,6 +1953,11 @@ function VocabView(props: {
                 aria-label={`查看 ${word.lemma} 详情`}
               >
                 <span className="font-reading text-xl font-bold">{word.lemma}</span>
+                {word.kind === "phrase" && (
+                  <span className="ml-2 rounded-full bg-[var(--amber-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--amber)]">
+                    短语
+                  </span>
+                )}
                 <span className="ml-2 text-sm text-[var(--dim)]">
                   {word.phonetic} {word.pos}
                 </span>
@@ -1573,6 +1995,35 @@ function VocabView(props: {
                     </p>
                   </>
                 )}
+                <div className="mt-4">
+                  <p className="text-xs font-semibold text-[var(--dim)]">
+                    掌握程度（熟词不再高亮，也退出复习队列）
+                  </p>
+                  <div className="mt-2 grid grid-cols-3 gap-2" role="group" aria-label={`${word.lemma} 掌握程度`}>
+                    {(
+                      [
+                        ["new", "生 · 还不认识"],
+                        ["learning", "学 · 正在记"],
+                        ["mastered", "熟 · 已掌握"],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-label={`标记为${label}`}
+                        aria-pressed={word.status === value}
+                        onClick={() => setStatus.mutate({ id: word.id, status: value })}
+                        className={`rounded-xl px-2 py-2.5 text-sm font-medium ${
+                          word.status === value
+                            ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                            : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="mt-3 flex gap-2">
                   {word.documentId && (
                     <button
@@ -1597,6 +2048,157 @@ function VocabView(props: {
         ))}
       </div>
     </div>
+  );
+}
+
+
+// ---------------------------------------------------------------------------
+// 生词电台: word -> Chinese meaning -> example/context sentence, continuous.
+// ---------------------------------------------------------------------------
+
+function WordRadio({ today }: { today: string }) {
+  const vocab = useQuery({
+    queryKey: ["vocab-radio", today],
+    queryFn: () => api.listVocab({ today, dueOnly: false, search: "" }),
+  });
+  const [scope, setScope] = useState<"due" | "all">("due");
+  const [index, setIndex] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const chainRef = useRef(0);
+
+  const queue = useMemo(() => {
+    const words = (vocab.data?.words ?? []).filter((w) => w.status !== "mastered");
+    return scope === "due" ? words.filter((w) => w.dueDate <= today) : words;
+  }, [vocab.data, scope, today]);
+  const current = queue[Math.min(index, Math.max(0, queue.length - 1))];
+
+  const stop = () => {
+    chainRef.current++;
+    try { window.speechSynthesis.cancel(); } catch { /* unsupported */ }
+    setPlaying(false);
+    setPaused(false);
+  };
+  useEffect(() => stop, []);
+
+  const playFrom = (start: number) => {
+    if (queue.length === 0) return;
+    const chain = ++chainRef.current;
+    try { window.speechSynthesis.cancel(); } catch { /* unsupported */ }
+    setPlaying(true);
+    setPaused(false);
+    const speakItem = (i: number) => {
+      if (chainRef.current !== chain) return;
+      const word = queue[i];
+      if (!word) { setPlaying(false); return; }
+      setIndex(i);
+      const parts: { text: string; lang: string; rate: number }[] = [
+        { text: word.lemma, lang: "en-US", rate: 0.85 },
+        { text: word.meaningZh, lang: "zh-CN", rate: 0.95 },
+      ];
+      const sentence = word.exampleEn || word.contextSentence;
+      if (sentence) parts.push({ text: sentence, lang: "en-US", rate: 0.92 });
+      if (word.exampleZh) parts.push({ text: word.exampleZh, lang: "zh-CN", rate: 0.95 });
+      let part = 0;
+      const nextPart = () => {
+        if (chainRef.current !== chain) return;
+        const item = parts[part++];
+        if (!item) { speakItem(i + 1); return; }
+        const u = new SpeechSynthesisUtterance(item.text);
+        u.lang = item.lang;
+        u.rate = item.rate;
+        u.onend = nextPart;
+        u.onerror = nextPart;
+        window.speechSynthesis.speak(u);
+      };
+      nextPart();
+    };
+    speakItem(start);
+  };
+
+  return (
+    <section aria-label="生词电台" className="mt-4 rounded-2xl bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <Radio className="text-[var(--accent)]" size={22} />
+        <div className="min-w-0 flex-1">
+          <p className="font-semibold">生词电台</p>
+          <p className="text-xs text-[var(--dim)]">连播：单词 → 中文义 → 例句与译文，散步通勤磨耳朵</p>
+        </div>
+        <div className="flex rounded-full bg-[var(--surface-alt)] p-1 text-sm">
+          {([["due", "待复习"], ["all", "全部生词"]] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-label={`电台范围 ${label}`}
+              aria-pressed={scope === value}
+              onClick={() => { stop(); setScope(value); setIndex(0); }}
+              className={`rounded-full px-3 py-1.5 ${scope === value ? "bg-[var(--surface)] font-semibold text-[var(--accent)]" : ""}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {queue.length === 0 ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          {scope === "due" ? "今天没有待复习的词，切到「全部生词」也能听。" : "生词本还是空的，读文章时存几个词再来听。"}
+        </p>
+      ) : (
+        <>
+          <p className="mt-3 text-center">
+            <span className="font-reading text-2xl font-bold">{current?.lemma}</span>
+            <span className="ml-2 text-sm text-[var(--dim)]">{current?.meaningZh}</span>
+          </p>
+          <p className="mt-1 text-center text-xs text-[var(--dim)]">
+            第 {Math.min(index + 1, queue.length)} / {queue.length} 个
+          </p>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            <button
+              type="button" aria-label="上一个词"
+              onClick={() => playFrom(Math.max(0, index - 1))}
+              className="rounded-full bg-[var(--surface-alt)] p-3"
+            >
+              <SkipBack size={19} />
+            </button>
+            {playing && !paused ? (
+              <button
+                type="button" aria-label="暂停电台"
+                onClick={() => { try { window.speechSynthesis.pause(); } catch { /* noop */ } setPaused(true); }}
+                className="rounded-full bg-[var(--accent)] p-4 text-[var(--on-accent)]"
+              >
+                <Pause size={22} />
+              </button>
+            ) : (
+              <button
+                type="button" aria-label={paused ? "继续播放" : "播放生词电台"}
+                onClick={() => {
+                  if (paused) {
+                    try { window.speechSynthesis.resume(); } catch { /* noop */ }
+                    setPaused(false);
+                  } else playFrom(index);
+                }}
+                className="rounded-full bg-[var(--accent)] p-4 text-[var(--on-accent)]"
+              >
+                <Play size={22} />
+              </button>
+            )}
+            <button
+              type="button" aria-label="下一个词"
+              onClick={() => playFrom(Math.min(queue.length - 1, index + 1))}
+              className="rounded-full bg-[var(--surface-alt)] p-3"
+            >
+              <SkipForward size={19} />
+            </button>
+            <button
+              type="button" aria-label="停止电台" onClick={stop}
+              className="rounded-full bg-[var(--surface-alt)] p-3 text-[var(--dim)]"
+            >
+              <Square size={17} />
+            </button>
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
@@ -1745,7 +2347,149 @@ function ReviewView({ today }: { today: string }) {
           </article>
         </div>
       )}
+
+      <ReviewPassage today={today} />
     </div>
+  );
+}
+
+
+// 本周生词复习短文 + 挖空自测
+function ReviewPassage({ today }: { today: string }) {
+  type Passage = ApiResponse<typeof api, "generateReviewPassage">;
+  const [result, setResult] = useState<Passage | null>(null);
+  const [inputs, setInputs] = useState<Record<number, string>>({});
+  const [checked, setChecked] = useState(false);
+  const [showFull, setShowFull] = useState(false);
+  const generate = useMutation({
+    mutationFn: () => api.generateReviewPassage({ today }),
+    onSuccess: (res) => {
+      setResult(res);
+      setInputs({});
+      setChecked(false);
+      setShowFull(false);
+    },
+    onError: () => {},
+  });
+
+  const blanks = result?.answers ?? [];
+  const isCorrect = (n: number) => {
+    const answer = blanks[n - 1]?.word ?? "";
+    const given = (inputs[n] ?? "").trim().toLowerCase().replace(/[^a-z' -]/g, "");
+    return given.length > 0 && given === answer.toLowerCase();
+  };
+  const score = blanks.filter((_, i) => isCorrect(i + 1)).length;
+  const clozeParts = (result?.cloze ?? "").split(/____\((\d+)\)/g);
+
+  return (
+    <section aria-label="生词复习短文" className="mx-auto mt-8 max-w-xl rounded-3xl bg-[var(--surface)] p-5 md:p-6">
+      <div className="flex items-start gap-3">
+        <Sparkles className="mt-0.5 shrink-0 text-[var(--accent)]" size={22} />
+        <div className="min-w-0 flex-1">
+          <h2 className="font-reading text-xl font-bold">本周生词复习短文</h2>
+          <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+            用你本周存的生词和短语编一篇兴趣主题短文，生词挖空，先填再核对——在语境里记比孤立卡片牢。
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={() => generate.mutate()}
+        disabled={generate.isPending}
+        className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50"
+      >
+        {generate.isPending && <Loader2 size={17} className="animate-spin" />}
+        {generate.isPending ? "正在用你的生词编短文…" : result ? "再生成一篇" : "生成复习短文并挖空"}
+      </button>
+      {generate.error && <p className="mt-3 text-sm text-[var(--amber)]">生成失败，检查网络后再试。</p>}
+      {result?.error && <p className="mt-3 text-sm leading-6 text-[var(--amber)]">{result.error}</p>}
+
+      {result && !result.error && (
+        <div className="mt-5">
+          <h3 className="font-reading text-lg font-bold">{result.title}</h3>
+          <p className="mt-1 text-xs text-[var(--dim)]">共 {blanks.length} 个空，填入本周生词（注意词形变化）</p>
+          <div className="font-reading mt-3 text-[17px] leading-9">
+            {clozeParts.map((part, i) => {
+              if (i % 2 === 0) return <span key={i}>{part}</span>;
+              const n = Number(part);
+              const ok = checked && isCorrect(n);
+              const bad = checked && !isCorrect(n);
+              return (
+                <span key={i} className="mx-0.5 inline-flex items-baseline gap-1 align-baseline">
+                  <input
+                    aria-label={`第 ${n} 个空`}
+                    value={inputs[n] ?? ""}
+                    onChange={(e) => setInputs((prev) => ({ ...prev, [n]: e.target.value }))}
+                    placeholder={`(${n})`}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    className={`w-32 rounded-lg border px-2 py-0.5 text-[15px] outline-none ${
+                      ok
+                        ? "border-[var(--accent)] bg-[var(--surface-alt)]"
+                        : bad
+                          ? "border-red-400 bg-red-50 text-red-700"
+                          : "border-[var(--border)] bg-[var(--bg)]"
+                    }`}
+                  />
+                  {checked && (ok ? <Check size={15} className="text-[var(--accent)]" /> : (
+                    <span className="font-ui text-[13px] font-semibold text-red-600">
+                      {blanks[n - 1]?.word}
+                    </span>
+                  ))}
+                </span>
+              );
+            })}
+          </div>
+
+          {!checked ? (
+            <button
+              type="button"
+              onClick={() => setChecked(true)}
+              className="mt-4 w-full rounded-xl border border-[var(--border)] px-4 py-3 font-semibold"
+            >
+              核对答案
+            </button>
+          ) : (
+            <p role="status" className="mt-4 rounded-xl bg-[var(--surface-alt)] px-4 py-3 text-sm">
+              答对 {score} / {blanks.length} 个。
+              {score === blanks.length ? "全部记住，这批词可以往「熟」推进了。" : "错的空已标出正确答案，读一遍全文再记。"}
+            </p>
+          )}
+
+          <div className="mt-4 flex flex-wrap gap-2">
+            {blanks.map((a, i) => (
+              <span key={i} className="rounded-full bg-[var(--amber-bg)] px-3 py-1.5 text-sm text-[var(--amber)]">
+                {i + 1}. {a.word} · {a.meaningZh}
+              </span>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFull((v) => !v)}
+            className="mt-4 text-sm font-medium text-[var(--accent)]"
+          >
+            {showFull ? "收起全文与译文" : "看全文与中文译文"}
+          </button>
+          {showFull && (
+            <div className="mt-2">
+              <p className="font-reading leading-8">{result.passage}</p>
+              <button
+                type="button"
+                aria-label="朗读复习短文"
+                onClick={() => speak(result.passage)}
+                className="mt-2 flex items-center gap-1 text-sm text-[var(--dim)]"
+              >
+                <Volume2 size={15} /> 朗读全文
+              </button>
+              <p className="mt-3 rounded-xl bg-[var(--surface-alt)] p-3 text-[15px] leading-7 text-[var(--dim)]">
+                {result.translationZh}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -1760,6 +2504,12 @@ function SettingsView(props: { profile: Home["profile"]; onSaved: () => void }) 
   const [fontSize, setFontSize] = useState(props.profile.fontSize);
   const [lineHeight, setLineHeight] = useState(props.profile.lineHeightPct);
   const [theme, setTheme] = useState(props.profile.theme);
+  const [inlineGloss, setInlineGlossState] = useState(props.profile.inlineGloss);
+  const glossToggle = useMutation({
+    mutationFn: (enabled: boolean) => api.setInlineGloss({ enabled }),
+    onSuccess: () => props.onSaved(),
+    onError: () => {},
+  });
   const [savedNote, setSavedNote] = useState("");
 
   const save = useMutation({
@@ -1880,6 +2630,31 @@ function SettingsView(props: { profile: Home["profile"]; onSaved: () => void }) 
         <p className="font-reading mt-3 rounded-xl bg-[var(--surface-alt)] p-4" style={{ fontSize, lineHeight: lineHeight / 100 }}>
           The quick brown fox jumps over the lazy dog. Reading a little every day beats cramming once a month.
         </p>
+        <button
+          type="button"
+          aria-label="行内小释义开关"
+          aria-pressed={inlineGloss}
+          onClick={() => {
+            const next = !inlineGloss;
+            setInlineGlossState(next);
+            glossToggle.mutate(next);
+          }}
+          className={`mt-4 flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left ${
+            inlineGloss ? "border-[var(--accent)] bg-[var(--surface-alt)]" : "border-[var(--border)]"
+          }`}
+        >
+          <span>
+            <span className="block font-medium">行内小释义</span>
+            <span className="block text-sm text-[var(--dim)]">
+              生词上方直接显示简短中文义，不点开、不打断阅读（熟词不显示）
+            </span>
+          </span>
+          <span className={`shrink-0 rounded-full px-3 py-1 text-sm font-semibold ${
+            inlineGloss ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface-alt)] text-[var(--dim)]"
+          }`}>
+            {inlineGloss ? "开" : "关"}
+          </span>
+        </button>
         <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label="阅读主题">
           {[
             ["auto", "跟随系统"],
@@ -1917,7 +2692,96 @@ function SettingsView(props: { profile: Home["profile"]; onSaved: () => void }) 
           {savedNote}
         </p>
       )}
+
+      <UsagePanel />
     </div>
+  );
+}
+
+
+// AI 用量与成本估算（为将来上架收费测算；价格为 2026-12 公开价）
+const USAGE_LABELS: Record<string, string> = {
+  lookup_word: "点词查词",
+  explain_sentence: "拆长难句",
+  translate_paragraph: "段落翻译",
+  recommend_curation: "每日推荐·AI 挑选",
+  recommend_web_search: "每日推荐·联网搜索",
+  review_passage: "复习短文生成",
+};
+// USD per 1M tokens, public list prices checked 2026-12-31:
+// cheap = Claude Haiku 5.5 ($0.10/$0.50); mid = GPT-5 mini class ($0.25/$2.00).
+// Web search priced per request (DeepSeek Search API $0.75/1000, 2026-12).
+const PRICE_TIERS = [
+  { label: "低价档（Haiku 5.5 级）", input: 0.1, output: 0.5 },
+  { label: "中档（GPT-5 mini 级）", input: 0.25, output: 2.0 },
+];
+const SEARCH_USD_PER_CALL = 0.00075;
+const USD_CNY = 7.2;
+
+function UsagePanel() {
+  const usage = useQuery({
+    queryKey: ["usage-stats"],
+    queryFn: () => api.usageStats({ days: 30 }),
+  });
+  const rows = usage.data?.rows ?? [];
+  const costUsd = (tier: (typeof PRICE_TIERS)[number]) =>
+    rows.reduce((sum, r) => {
+      if (r.action === "recommend_web_search") return sum + r.calls * SEARCH_USD_PER_CALL;
+      return sum + (r.estInputTokens * tier.input + r.estOutputTokens * tier.output) / 1_000_000;
+    }, 0);
+  return (
+    <section className="mt-4 rounded-2xl bg-[var(--surface)] p-5" aria-label="AI 用量与成本估算">
+      <h2 className="font-semibold">AI 用量与成本估算（近 30 天）</h2>
+      <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+        每次 AI 调用都记了次数和输入/输出规模，token 按字符构成估算（中文约 1 字 1 token、英文约 4 字符 1 token）；
+        查词/拆句/翻译命中缓存不花钱。生词电台用设备自带语音合成，零成本。
+        折算价为 2026-12-31 查到的公开价：低价档 Claude Haiku 5.5 输入 $0.10 / 输出 $0.50（每百万 token），
+        中档 GPT-5 mini 级 $0.25 / $2.00；联网搜索按 $0.75/千次；汇率按 1 美元≈7.2 元。
+      </p>
+      {usage.isPending && <p className="mt-3 text-sm text-[var(--dim)]">加载中…</p>}
+      {usage.data && rows.length === 0 && (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          还没有用量记录。去读一篇文章、点几个词，这里就会开始累计。
+        </p>
+      )}
+      {rows.length > 0 && (
+        <>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full min-w-[30rem] text-left text-sm">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                  <th className="py-2 pr-2 font-medium">动作</th>
+                  <th className="py-2 pr-2 font-medium">次数</th>
+                  <th className="py-2 pr-2 font-medium">缓存命中</th>
+                  <th className="py-2 pr-2 font-medium">单次输入 token</th>
+                  <th className="py-2 font-medium">单次输出 token</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.action} className="border-b border-[var(--border)] last:border-0">
+                    <td className="py-2 pr-2">{USAGE_LABELS[r.action] ?? r.action}</td>
+                    <td className="py-2 pr-2">{r.calls}</td>
+                    <td className="py-2 pr-2">{r.cachedCalls}</td>
+                    <td className="py-2 pr-2">{r.action === "recommend_web_search" ? "—" : `约 ${r.avgInputTokens}`}</td>
+                    <td className="py-2">{r.action === "recommend_web_search" ? "—" : `约 ${r.avgOutputTokens}`}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2">
+            {PRICE_TIERS.map((tier) => (
+              <p key={tier.label} className="rounded-xl bg-[var(--surface-alt)] px-4 py-3 text-sm">
+                按{tier.label}折算，近 30 天用量约{" "}
+                <strong>¥{(costUsd(tier) * USD_CNY).toFixed(2)}</strong>
+                <span className="text-[var(--dim)]">（${costUsd(tier).toFixed(3)}）</span>
+              </p>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
